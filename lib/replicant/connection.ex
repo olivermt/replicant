@@ -123,6 +123,7 @@ defmodule Replicant.Connection do
           store_retry_count: non_neg_integer(),
           command_error: %{
             optional(:last_class) => atom(),
+            optional(:frame_seen) => true,
             count: non_neg_integer(),
             max_retries: non_neg_integer(),
             store_paced: boolean()
@@ -397,8 +398,13 @@ defmodule Replicant.Connection do
     # would need the disconnect reason threaded through state, which postgrex discards on
     # `{:disconnect}` — the marker is the best available discriminator; the residual is off-by-one
     # in the conservative direction, in a rare concurrent-outage corner.
-    class = Process.delete({__MODULE__, :command_error_class}) || :unclassified_disconnect
-    ce = state.command_error
+
+    # Replicant enters :streaming before the server accepts START_REPLICATION.
+    # Only a frame proves that this session got past the command. Consume both
+    # markers even on exempt disconnects so the next attempt starts clean.
+    {seen, ce} = Map.pop(state.command_error, :frame_seen)
+    fallback = if seen, do: :stream_disconnect, else: :unclassified_disconnect
+    class = Process.delete({__MODULE__, :command_error_class}) || fallback
     flow = state.flow |> disarm_health() |> clear_slot_wait()
     watchdog_disconnect? = match?({:disconnect, _}, flow.watchdog_recovery)
 
@@ -752,6 +758,8 @@ defmodule Replicant.Connection do
               :object_in_use,
               :too_many_connections,
               :admin_shutdown,
+              :crash_shutdown,
+              :cannot_connect_now,
               :configuration_limit_exceeded
             ],
        do: code
@@ -938,25 +946,15 @@ defmodule Replicant.Connection do
   @impl true
   # Track WAL progress for durability/snapshot boundaries, independently of queue credits.
   def handle_data(<<?w, _wal_start::64, wal_end::64, _clock::64, payload::binary>>, state) do
-    state = received(state)
+    state = received_frame(state)
     stream_floor_lsn = seed_stream_floor(state, wal_end)
 
     received_lsn = max(state.received_lsn, wal_end)
 
-    # A6 watchdog reset: this XLogData frame proves START_REPLICATION was accepted, so the
-    # pre-frame command-error budget is spent. Only rebuild the inner map when the counter is
-    # non-zero (keep the steady-state hot path allocation-free); the reset itself rides the
-    # frame's existing state rebuild.
-    command_error =
-      if state.command_error.count > 0,
-        do: %{state.command_error | count: 0},
-        else: state.command_error
-
     state = %{
       state
       | received_lsn: received_lsn,
-        stream_floor_lsn: stream_floor_lsn,
-        command_error: command_error
+        stream_floor_lsn: stream_floor_lsn
     }
 
     # Whenever the pipeline is in incremental MODE (incremental?/1 checks the snapshot mode and
@@ -986,7 +984,7 @@ defmodule Replicant.Connection do
   # keepalive_ack/3 — idle-advance a state mirror to wal_end, while an append log and every
   # non-idle sink reply only with the durable checkpoint (never the received wal_end).
   def handle_data(<<?k, wal_end::64, _clock::64, reply::8>>, state) do
-    state = received(state)
+    state = received_frame(state)
 
     # Whenever the pipeline is in incremental MODE (incremental?/1 stays true for the whole
     # pipeline lifetime, not only during an active backfill), forward the keepalive frontier so
@@ -1001,23 +999,25 @@ defmodule Replicant.Connection do
       )
     end
 
-    # A6 watchdog reset: a primary keepalive proves the walsender accepted START_REPLICATION and
-    # is live, so an idle-but-healthy publication that reconnects on a blip still clears its
-    # pre-frame command-error budget. Cheap: only rebuild when the counter is non-zero (the
-    # steady-state keepalive leaves it untouched).
-    state =
-      if state.command_error.count > 0,
-        do: %{state | command_error: %{state.command_error | count: 0}},
-        else: state
-
     keepalive_ack(wal_end, reply, state)
   end
 
   # Postgrex has left COPY mode. Reconnect through the same assembler retirement
   # and timer cancellation as a socket disconnect.
-  def handle_data(:done, _state), do: {:disconnect, :stream_ended}
+  def handle_data(:done, _state) do
+    Process.put({__MODULE__, :command_error_class}, :stream_ended)
+    {:disconnect, :stream_ended}
+  end
 
   def handle_data(_other, state), do: {:noreply, state}
+
+  # Only the first WAL or keepalive frame needs to reset the command budget.
+  defp received_frame(%{command_error: %{frame_seen: true}} = state), do: received(state)
+
+  defp received_frame(state) do
+    budget = Map.merge(state.command_error, %{count: 0, frame_seen: true})
+    received(%{state | command_error: budget})
+  end
 
   @impl true
   def handle_info(_message, %{step: :command_error_halted} = state), do: {:noreply, state}

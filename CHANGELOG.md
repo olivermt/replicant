@@ -25,7 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Halt on the first replication query error with a recognized permanent
   PostgreSQL SQLSTATE. The command halt event reports a fixed reason atom.
   Other pre-frame failures still use `max_command_retries`. On exhaustion,
-  the event includes the last counted failure’s `error_class`. See the
+  the event includes the last counted failure’s `error_class`, distinguishing
+  an explicit COPY end, a live stream disconnect and a disconnect before
+  the first frame. See the
   [recovery guide](documentation/how-to/recover.md#understand-the-retry-budgets).
 - Quick and qualification run the same source and declaration checks before
   compiling Replicant or starting PostgreSQL. The covering parity check verifies

@@ -244,7 +244,8 @@ defmodule Replicant.ConnectionTest do
           last_commit_lsn: 0x1000
         )
 
-      assert {:noreply, ^st} = Connection.handle_data(<<?k, 0x9999::64, 0::64, 0::8>>, st)
+      expected = put_in(st.command_error[:frame_seen], true)
+      assert {:noreply, ^expected} = Connection.handle_data(<<?k, 0x9999::64, 0::64, 0::8>>, st)
     end
 
     test "IDLE + no reply requested: VOLUNTEERS a status update acking wal_end (A1)" do
@@ -322,7 +323,8 @@ defmodule Replicant.ConnectionTest do
         state(checkpoint_lsn: 0x1000, received_lsn: 0x1000, in_txn: true, last_commit_lsn: 0x1000)
 
       keepalive = <<?k, 0x9999::64, 0::64, 0::8>>
-      assert {:noreply, ^st} = Connection.handle_data(keepalive, st)
+      expected = put_in(st.command_error[:frame_seen], true)
+      assert {:noreply, ^expected} = Connection.handle_data(keepalive, st)
     end
 
     test "IDLE but wal_end <= checkpoint + no reply: no redundant send" do
@@ -335,7 +337,8 @@ defmodule Replicant.ConnectionTest do
         )
 
       keepalive = <<?k, 0x1000::64, 0::64, 0::8>>
-      assert {:noreply, ^st} = Connection.handle_data(keepalive, st)
+      expected = put_in(st.command_error[:frame_seen], true)
+      assert {:noreply, ^expected} = Connection.handle_data(keepalive, st)
     end
 
     test "ordering invariant (A1 §3.2): a Begin forwarded via forward_message blocks the next keepalive's idle-ack" do
@@ -1528,6 +1531,32 @@ defmodule Replicant.ConnectionTest do
                       }}
     end
 
+    test "a stream disconnect is only reported for the attempt that received frames" do
+      st = state(max_command_retries: 0, in_txn: true)
+      keepalive = <<?k, 0x2000::64, 0::64, 0::8>>
+      assert {:noreply, live} = Connection.handle_data(keepalive, st)
+      assert {:noreply, ^live} = Connection.handle_data(keepalive, live)
+      assert {:noreply, dropped} = Connection.handle_disconnect(live)
+      assert {:noreply, _} = Connection.handle_connect(dropped)
+
+      assert_receive {:cmd_halt, %{},
+                      %{attempt: 1, reason: :exhausted, error_class: :stream_disconnect}}
+
+      assert {:noreply, next} = Connection.handle_disconnect(dropped)
+      assert next.command_error.last_class == :unclassified_disconnect
+    end
+
+    test "query results distinguish server crash shutdown and temporary unavailability" do
+      for {code, class} <- [{"57P02", :crash_shutdown}, {"57P03", :cannot_connect_now}] do
+        st = state(max_command_retries: 0)
+        error = Postgrex.Error.exception(postgres: %{code: code})
+        assert {:disconnect, :query_error} = Connection.handle_result(error, st)
+        assert {:noreply, dropped} = Connection.handle_disconnect(st)
+        assert {:noreply, _} = Connection.handle_connect(dropped)
+        assert_receive {:cmd_halt, %{}, %{reason: :exhausted, error_class: ^class}}
+      end
+    end
+
     test "a disconnect without a command result does not reuse a prior SQLSTATE" do
       base = state(command_error_count: 0, max_command_retries: 1, store_retry_count: 0)
       error = Postgrex.Error.exception(postgres: %{code: "53300"})
@@ -1653,6 +1682,7 @@ defmodule Replicant.ConnectionTest do
 
       assert {:disconnect, :stream_ended} = Connection.handle_data(:done, st)
       assert {:noreply, disconnected} = Connection.handle_disconnect(st)
+      assert disconnected.command_error.last_class == :stream_ended
       assert disconnected.step == :disconnected
       assert disconnected.flow.health_timer == nil
       assert Process.read_timer(timer) == false
@@ -1723,6 +1753,8 @@ defmodule Replicant.ConnectionTest do
 
       assert {:noreply, new_state} = Connection.handle_data(xlog, st)
       assert new_state.command_error.count == 0
+      assert {:noreply, dropped} = Connection.handle_disconnect(new_state)
+      assert dropped.command_error.last_class == :stream_disconnect
     end
 
     test "a ?k keepalive frame resets command_error_count to 0" do
